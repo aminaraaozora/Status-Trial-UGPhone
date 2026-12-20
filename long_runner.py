@@ -25,12 +25,10 @@ PING_AUTO_DELETE = 300
 WAIT_AFTER_GOTO_S = 12
 UI_MARKER_TEXT = "Tạo máy UGPhone"
 
-REFRESH_EVERY_MIN = 10             # goto-thừa chống stale (CHƯA bỏ: chờ anh trả lời freshness)
+REFRESH_EVERY_MIN = 10
 MAX_REAL_GOTO = 40
-GOTO_UNK_RETRY = 3                 # UNK ngay sau goto-thừa -> retry peek chờ hydrate
+GOTO_UNK_RETRY = 3
 GOTO_UNK_RETRY_WAIT_S = 8
-
-# 🆕 v5.3: recovery UNK = ép về buydevice (cure redirect Dashboard do anti-console/idle)
 MAX_RECOVERY_GOTO = 40
 
 CF_STUCK_RESTART_MIN = 4
@@ -50,7 +48,6 @@ PREV_STATE_FILE = os.path.join(DATA_DIR, "prev_state.json")
 OWNER_PING_ID_FILE = os.path.join(DATA_DIR, "owner_ping_id.txt")
 DEBUG_SHOT = os.path.join(DEBUG_DIR, "last_error.png")
 
-# MỖI flag = 2 ký tự regional-indicator (U+1F1E6..U+1F1FF). ĐỪNG để cụt.
 REGIONS = {
     'SG': {'name': 'Singapore', 'flag': '🇸🇬'},
     'HK': {'name': 'Hong Kong',  'flag': '🇭🇰'},
@@ -69,22 +66,36 @@ def ensure_dirs():
             os.makedirs(d)
 
 # =====================================================================
-# push ảnh debug NGAY khi chụp (throttle 60s) - giữ từ v5.2
+# 🆕 v5.5: push ảnh debug NGAY khi chụp (throttle 60s)
+#   BUG v5.4: git commit giữa job fail vì user.name/email CHƯA set
+#   (workflow chỉ set ở bước Commit CUỐI job) -> ảnh nằm chết trên runner.
+#   FIX: inline -c user.* vào commit (không cần config global), và
+#   BẮT returncode commit -> fail thì in ⚠️ thay vì nuốt im lặng.
 # =====================================================================
 _last_debug_push_ts = [0.0]
 def push_debug_shot():
     now = time.time()
     if now - _last_debug_push_ts[0] < 60:
         return
+    _last_debug_push_ts[0] = now
     try:
         subprocess.run(["git", "add", "data/debug/last_error.png"], check=False, timeout=30)
         r = subprocess.run(["git", "diff", "--cached", "--quiet"], check=False)
-        _last_debug_push_ts[0] = now
         if r.returncode == 0:
+            return  # ảnh giống lần trước, không có gì mới để push (GitHub vẫn còn ảnh cũ = đủ bằng chứng)
+        c = subprocess.run(
+            ["git", "-c", "user.name=github-actions[bot]",
+                     "-c", "user.email=github-actions[bot]@users.noreply.github.com",
+                     "commit", "-m", "debug: last_error.png [skip ci]"],
+            capture_output=True, text=True, check=False, timeout=30)
+        if c.returncode != 0:
+            print(f"⚠️ commit debug FAIL (returncode {c.returncode}): {c.stderr.strip()[:120]}")
             return
-        subprocess.run(["git", "commit", "-m", "debug: last_error.png [skip ci]"], check=False, timeout=30)
-        subprocess.run(["git", "push"], check=False, timeout=60)
-        print("📤 Đã push ảnh debug lên repo (soi ngay được)")
+        p = subprocess.run(["git", "push"], capture_output=True, text=True, check=False, timeout=60)
+        if p.returncode != 0:
+            print(f"⚠️ push debug FAIL (returncode {p.returncode}): {p.stderr.strip()[:120]}")
+        else:
+            print("📤 Đã push ảnh debug lên repo (soi ngay được, không đợi job chết)")
     except Exception as e:
         print(f"⚠️ push debug lỗi (bỏ qua, còn commit cuối job): {e}")
 
@@ -280,11 +291,6 @@ def open_browser():
         print(f"❌ Mở browser lỗi: {e}")
         return None
 
-# =====================================================================
-# 🆕 v5.3: RECOVERY UNK -> ép về buydevice (cure redirect Dashboard)
-#   Trả (cured, regions, via). Cure = GREEN + parse đủ 5 region.
-#   Chỉ 1 lần/episode (unk_recovery_done), có quota riêng.
-# =====================================================================
 def try_recover(browser, counters):
     if counters['unk_recovery_done'] or counters['recovery_goto_used'] >= MAX_RECOVERY_GOTO:
         return False, None, None
@@ -437,7 +443,7 @@ def check_and_ping(regions, prev_state):
 # MAIN LOOP
 # =====================================================================
 def main():
-    print("🏁 v5.3 starting (UNK recovery: ép về buydevice khi bị đá về Dashboard)")
+    print("🏁 v5.5 starting (fix ảnh debug: commit giữa job có user config + báo fail)")
     ensure_dirs()
     msg_id, prev_state, owner_ping_id = load_state()
     state = {'owner_ping_msg_id': owner_ping_id, 'last_cleared_ts': None,
@@ -452,19 +458,18 @@ def main():
     mins_since_goto = 0
 
     mode = classify(browser.peek_html())
-    cf_min = 1 if mode == 'CF' else 0
-    srv_min = 1 if mode == 'SRV' else 0
-    unk_min = 1 if mode == 'UNK' else 0
+    cf_min = 0; srv_min = 0; unk_min = 0
     cf_clicked = False
+    cf_snapped = False
     if mode == 'CF':
         browser.click_turnstile(); cf_clicked = True
         mode = classify(browser.peek_html())
-        cf_min = 1 if mode == 'CF' else 0
+        if mode == 'CF':
+            snap_and_push(browser); cf_snapped = True
     if mode == 'SRV':
         snap_and_push(browser)
         print("🟠 Mở job đã thấy server Hanami 520/5xx -> CHỜ thụ động (log thôi, không ping).")
     if mode == 'UNK':
-        # mở job đã bị đá về Dashboard -> recovery ngay
         cured, rc, vc = try_recover(browser, state)
         if cured:
             mode = 'GREEN'; unk_min = 0
@@ -492,6 +497,7 @@ def main():
             last_minute_key = minute_key
             hhmm = vn_now.strftime('%H:%M')
             mins_since_goto += 1
+            mode_before = mode
 
             if not browser.is_really_alive():
                 print(f"💀 [{hhmm}] Browser chết (title fail) -> reopen...")
@@ -506,18 +512,18 @@ def main():
                 time.sleep(REOPEN_COOLDOWN_S)
                 browser = open_browser()
                 if not browser:
-                    exit_reason = 'open-fail'
+                    exit_reason = 'dead-openfail'
                     print("❌ Reopen thất bại -> bó tay, ping rồi dừng êm.")
                     post_owner_ping_once(state)
                     break
                 real_goto_used += 1; mins_since_goto = 0
                 mode = classify(browser.peek_html())
-                cf_min = 1 if mode == 'CF' else 0
-                srv_min = 1 if mode == 'SRV' else 0
-                unk_min = 1 if mode == 'UNK' else 0
-                cf_clicked = False
+                cf_min = 0; srv_min = 0; unk_min = 0; cf_clicked = False; cf_snapped = False
                 if mode == 'CF':
                     browser.click_turnstile(); cf_clicked = True
+                    mode = classify(browser.peek_html())
+                    if mode == 'CF':
+                        snap_and_push(browser); cf_snapped = True
                 if mode == 'UNK':
                     cured, rc, vc = try_recover(browser, state)
                     if cured:
@@ -560,21 +566,23 @@ def main():
                             print(f"⚠️ [{hhmm}] GREEN nhưng parse thiếu ({via}) -> critical, giữ browser.")
                     elif nm == 'SRV':
                         mode, srv_min, cf_min, unk_min, cf_clicked = 'SRV', 1, 0, 0, False
+                        cf_snapped = False
                         snap_and_push(browser)
                         print(f"🟠 [{hhmm}] Server Hanami 520/5xx -> CHỜ thụ động.")
                     elif nm == 'CF':
                         mode, cf_min, srv_min, unk_min, cf_clicked = 'CF', 1, 0, 0, False
-                        snap_and_push(browser)
+                        snap_and_push(browser); cf_snapped = True
                         print(f"🟡 [{hhmm}] Rơi vào CF verify -> click best-effort rồi chờ tự nhả.")
                         browser.click_turnstile(); cf_clicked = True
                     else:
-                        # 🆕 v5.3: UNK khi đang GREEN (idle redirect về Dashboard) -> recovery
                         cured, rc, vc = try_recover(browser, state)
                         if cured:
                             regions, via = rc, vc
+                            cf_snapped = False
                             print(f"↩️ [{hhmm}] Recovery cure idle-redirect -> GREEN (không ping).")
                         else:
                             mode, unk_min, srv_min, cf_min, cf_clicked = 'UNK', 1, 0, 0, False
+                            cf_snapped = False
                             snap_and_push(browser)
                             print(f"❓ [{hhmm}] peek trả Dashboard (UNK) + recovery fail -> chờ, quá {UNK_GIVEUP_MIN}p dừng êm.")
                 else:
@@ -583,24 +591,26 @@ def main():
                     if nm == 'GREEN':
                         print(f"✅ [{hhmm}] Hồi phục về GREEN (mode cũ={mode}) -> parse data.")
                         mode = 'GREEN'; cf_min = srv_min = unk_min = 0; cf_clicked = False; mins_since_goto = 0
+                        cf_snapped = False
                         regions, via = browser.parse_data()
                         if regions is None:
                             summary, reason = error_summary_reason('GREEN', via)
                             snap_and_push(browser)
                     elif nm == 'SRV':
                         mode, srv_min, cf_min, unk_min = 'SRV', srv_min + 1, 0, 0
+                        cf_snapped = False
                         if srv_min == 1: snap_and_push(browser)
                         print(f"🟠 [{hhmm}] Server Hanami 520/5xx (phút thứ {srv_min}) -> chờ thụ động, KHÔNG reload.")
                     elif nm == 'CF':
                         mode, cf_min, srv_min, unk_min = 'CF', cf_min + 1, 0, 0
-                        if cf_min == 1: snap_and_push(browser)
+                        if mode_before != 'CF' or not cf_snapped:
+                            snap_and_push(browser); cf_snapped = True
                         if not cf_clicked:
                             browser.click_turnstile(); cf_clicked = True
                         if cf_min >= CF_STUCK_RESTART_MIN:
                             if cf_restart_used >= MAX_CF_RESTART or real_goto_used >= MAX_REAL_GOTO:
                                 exit_reason = 'cf'
-                                print(f"🛑 [{hhmm}] Kẹt CF {cf_min}p (ctx {cf_restart_used}/{MAX_CF_RESTART}, goto {real_goto_used}/{MAX_REAL_GOTO}) -> bó tay, ping rồi dừng êm.")
-                                post_owner_ping_once(state)
+                                print(f"🛑 [{hhmm}] Kẹt CF {cf_min}p (ctx {cf_restart_used}/{MAX_CF_RESTART}, goto {real_goto_used}/{MAX_REAL_GOTO}) -> nhường job sau lấy runner/IP mới (CF KHÔNG ping vì job sau có thể sống).")
                                 break
                             cf_restart_used += 1; real_goto_used += 1
                             print(f"🔄 [{hhmm}] Kẹt CF {cf_min}p -> mở context Chrome mới lần {cf_restart_used}/{MAX_CF_RESTART} (cooldown {CF_RESTART_COOLDOWN_S}s)")
@@ -609,18 +619,17 @@ def main():
                             time.sleep(CF_RESTART_COOLDOWN_S)
                             browser = open_browser()
                             if not browser:
-                                exit_reason = 'open-fail'
-                                print("❌ Mở context mới thất bại -> bó tay, ping rồi dừng êm.")
-                                post_owner_ping_once(state)
+                                exit_reason = 'cf'
+                                print("❌ Mở context mới thất bại -> vẫn là bệnh CF, nhường job sau (không ping).")
                                 break
                             mins_since_goto = 0
                             mode = classify(browser.peek_html())
-                            cf_min = 1 if mode == 'CF' else 0
-                            srv_min = 1 if mode == 'SRV' else 0
-                            unk_min = 1 if mode == 'UNK' else 0
-                            cf_clicked = False
+                            cf_min = 0; srv_min = 0; unk_min = 0; cf_clicked = False; cf_snapped = False
                             if mode == 'CF':
                                 browser.click_turnstile(); cf_clicked = True
+                                mode = classify(browser.peek_html())
+                                if mode == 'CF':
+                                    snap_and_push(browser); cf_snapped = True
                             if mode == 'UNK':
                                 cured, rc, vc = try_recover(browser, state)
                                 if cured:
@@ -630,16 +639,17 @@ def main():
                         else:
                             print(f"⏳ [{hhmm}] Kẹt CF {cf_min}/{CF_STUCK_RESTART_MIN}p (đã click, chờ tự nhả) -> KHÔNG reload.")
                     else:
-                        # 🆕 v5.3: UNK từ mode SRV/CF/UNK. Lần đầu (unk_min sẽ =1) -> recovery 1 lần.
                         new_unk = unk_min + 1
                         if new_unk == 1:
                             cured, rc, vc = try_recover(browser, state)
                             if cured:
                                 mode = 'GREEN'; cf_min = srv_min = unk_min = 0; cf_clicked = False; mins_since_goto = 0
+                                cf_snapped = False
                                 regions, via = rc, vc
                                 print(f"↩️ [{hhmm}] Recovery cure (từ mode cũ) -> GREEN (không ping).")
                             else:
                                 mode, unk_min, srv_min, cf_min = 'UNK', new_unk, 0, 0
+                                cf_snapped = False
                                 snap_and_push(browser)
                                 if unk_min >= UNK_GIVEUP_MIN:
                                     exit_reason = 'unk'
@@ -667,7 +677,8 @@ def main():
                 last_regions = regions
                 fail_streak = 0
                 critical_fail_streak = 0
-                state['unk_recovery_done'] = False   # 🆕 v5.3: GREEN -> mở lại recovery cho episode kế
+                state['unk_recovery_done'] = False
+                cf_snapped = False
                 ket_qua = ", ".join(f"{c}: {bool(regions.get(c))}" for c in ['SG','HK','JP','DE','US'])
                 print(f"✅ Check [{hhmm}] ({via}): {ket_qua}")
                 msg_id = push_embed(last_regions, msg_id)
