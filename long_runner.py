@@ -48,6 +48,7 @@ PREV_STATE_FILE = os.path.join(DATA_DIR, "prev_state.json")
 OWNER_PING_ID_FILE = os.path.join(DATA_DIR, "owner_ping_id.txt")
 DEBUG_SHOT = os.path.join(DEBUG_DIR, "last_error.png")
 
+# MỖI flag = 2 ký tự regional-indicator (U+1F1E6..U+1F1FF). ĐỪNG để cụt.
 REGIONS = {
     'SG': {'name': 'Singapore', 'flag': '🇸🇬'},
     'HK': {'name': 'Hong Kong',  'flag': '🇭🇰'},
@@ -66,11 +67,8 @@ def ensure_dirs():
             os.makedirs(d)
 
 # =====================================================================
-# 🆕 v5.5: push ảnh debug NGAY khi chụp (throttle 60s)
-#   BUG v5.4: git commit giữa job fail vì user.name/email CHƯA set
-#   (workflow chỉ set ở bước Commit CUỐI job) -> ảnh nằm chết trên runner.
-#   FIX: inline -c user.* vào commit (không cần config global), và
-#   BẮT returncode commit -> fail thì in ⚠️ thay vì nuốt im lặng.
+# push ảnh debug NGAY khi chụp (throttle 60s) - bản v5.5 (inline user
+# config + bắt returncode commit/push -> hết bug "ảnh nằm chết trên runner")
 # =====================================================================
 _last_debug_push_ts = [0.0]
 def push_debug_shot():
@@ -82,7 +80,7 @@ def push_debug_shot():
         subprocess.run(["git", "add", "data/debug/last_error.png"], check=False, timeout=30)
         r = subprocess.run(["git", "diff", "--cached", "--quiet"], check=False)
         if r.returncode == 0:
-            return  # ảnh giống lần trước, không có gì mới để push (GitHub vẫn còn ảnh cũ = đủ bằng chứng)
+            return  # ảnh giống lần trước, không có gì mới để push
         c = subprocess.run(
             ["git", "-c", "user.name=github-actions[bot]",
                      "-c", "user.email=github-actions[bot]@users.noreply.github.com",
@@ -124,8 +122,16 @@ def is_cf_verifying(html):
         return False
     low = html.lower()
     return any(m in low for m in (
+        # biến thể CŨ (giữ nguyên)
         'verifying you are human', 'this may take a few seconds',
-        'checking your browser', 'just a moment'))
+        'checking your browser', 'just a moment',
+        # 🆕 v5.6: biến thể managed challenge MỚI — bằng chứng ảnh last_error.png
+        # (trang "Performing security verification" + spinner, không widget để click)
+        'performing security verification',
+        'this website uses a security service',
+        'verifies you are not a bot',
+        'protect against malicious bots',
+    ))
 
 def classify(html):
     if has_real_ui(html):
@@ -291,6 +297,9 @@ def open_browser():
         print(f"❌ Mở browser lỗi: {e}")
         return None
 
+# =====================================================================
+# RECOVERY UNK -> ép về buydevice (cure redirect Dashboard)
+# =====================================================================
 def try_recover(browser, counters):
     if counters['unk_recovery_done'] or counters['recovery_goto_used'] >= MAX_RECOVERY_GOTO:
         return False, None, None
@@ -443,7 +452,7 @@ def check_and_ping(regions, prev_state):
 # MAIN LOOP
 # =====================================================================
 def main():
-    print("🏁 v5.5 starting (fix ảnh debug: commit giữa job có user config + báo fail)")
+    print("🏁 v5.6 starting (fix classify: trang 'Performing security verification' = CF, không còn nhầm UNK -> hết ping oan qua cửa UNK)")
     ensure_dirs()
     msg_id, prev_state, owner_ping_id = load_state()
     state = {'owner_ping_msg_id': owner_ping_id, 'last_cleared_ts': None,
