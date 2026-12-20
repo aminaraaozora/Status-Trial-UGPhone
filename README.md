@@ -8,7 +8,7 @@
 
 **v5.3 — Chrome-CDP + peek-only + tự kéo về trang khi bị đá về Dashboard.**
 
-**Trạng thái 09/11/2026:** 🟢 Đang chạy. Cloudflare managed-auto tự nhả ~7 giây. Bot peek DOM mỗi phút, không reload liên tục. Khi site đá về Dashboard, bot recovery goto về buydevice và tự xanh lại mà không ping chủ.
+**Trạng thái 20/12/2026:** 🟡 Lỗi và đang trong quá trình fix lỗi
 
 </div>
 
