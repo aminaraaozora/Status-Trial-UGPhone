@@ -18,8 +18,8 @@ def main():
         try:
             print(f"[+] goto: {TARGET_URL}")
             page.goto(TARGET_URL, wait_until="domcontentloaded")
-            print("[*] chờ 12s cho Cloudflare tự verify...")
-            page.wait_for_timeout(12000)
+            print("[*] chờ 60s cho Cloudflare tự verify...")
+            page.wait_for_timeout(60000)
 
             title = page.title() or ""
             html = (page.content() or "").lower()
