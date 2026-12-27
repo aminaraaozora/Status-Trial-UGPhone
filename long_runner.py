@@ -34,6 +34,7 @@ MAX_RECOVERY_GOTO = 40
 CF_STUCK_RESTART_MIN = 4
 CF_GRACE_MIN = 2
 MAX_CF_RESTART = 3
+STARTUP_CF_MAX_RESTART = 1
 CF_RESTART_COOLDOWN_S = 30
 UNK_GIVEUP_MIN = 8
 MAX_BROWSER_REOPEN = 3
@@ -67,8 +68,7 @@ def ensure_dirs():
             os.makedirs(d)
 
 # =====================================================================
-# push ảnh debug NGAY khi chụp (throttle 60s) - bản v5.5 (inline user
-# config + bắt returncode commit/push -> hết bug "ảnh nằm chết trên runner")
+# push ảnh debug NGAY khi chụp (throttle 60s)
 # =====================================================================
 _last_debug_push_ts = [0.0]
 def push_debug_shot():
@@ -80,16 +80,18 @@ def push_debug_shot():
         subprocess.run(["git", "add", "data/debug/last_error.png"], check=False, timeout=30)
         r = subprocess.run(["git", "diff", "--cached", "--quiet"], check=False)
         if r.returncode == 0:
-            return  # ảnh giống lần trước, không có gì mới để push
+            return
         c = subprocess.run(
             ["git", "-c", "user.name=github-actions[bot]",
                      "-c", "user.email=github-actions[bot]@users.noreply.github.com",
                      "commit", "-m", "debug: last_error.png [skip ci]"],
-            capture_output=True, text=True, check=False, timeout=30)
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, timeout=30)
         if c.returncode != 0:
             print(f"⚠️ commit debug FAIL (returncode {c.returncode}): {c.stderr.strip()[:120]}")
             return
-        p = subprocess.run(["git", "push"], capture_output=True, text=True, check=False, timeout=60)
+        p = subprocess.run(["git", "push"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", check=False, timeout=60)
         if p.returncode != 0:
             print(f"⚠️ push debug FAIL (returncode {p.returncode}): {p.stderr.strip()[:120]}")
         else:
@@ -122,11 +124,10 @@ def is_cf_verifying(html):
         return False
     low = html.lower()
     return any(m in low for m in (
-        # biến thể CŨ (giữ nguyên)
+        # biến thể CŨ
         'verifying you are human', 'this may take a few seconds',
         'checking your browser', 'just a moment',
-        # 🆕 v5.6: biến thể managed challenge MỚI — bằng chứng ảnh last_error.png
-        # (trang "Performing security verification" + spinner, không widget để click)
+        # biến thể managed challenge MỚI (bằng chứng ảnh last_error.png)
         'performing security verification',
         'this website uses a security service',
         'verifies you are not a bot',
@@ -203,6 +204,8 @@ def regions_complete(regions):
 
 # =====================================================================
 # BROWSER WRAPPER (DrissionPage / Chrome-CDP)
+#   v6.0: args khớp ĐÚNG config win-test đã PASS+DATA+SOAK-CLEAN
+#   (thêm --lang=vi-VN). Windows desktop thật, KHÔNG Xvfb.
 # =====================================================================
 class ChromeCDPBrowser:
     def __init__(self):
@@ -210,9 +213,10 @@ class ChromeCDPBrowser:
         opt.set_argument('--no-sandbox')
         opt.set_argument('--disable-dev-shm-usage')
         opt.set_argument('--disable-gpu')
+        opt.set_argument('--lang=vi-VN')
         self.page = ChromiumPage(opt)
         self.name = "DrissionPage-ChromeCDP"
-        print(f"✅ Browser {self.name} đã khởi động (headed + CDP, Xvfb 1920x1080)")
+        print(f"✅ Browser {self.name} đã khởi động (headed + CDP, Windows desktop thật)")
 
     def real_goto(self, url):
         try:
@@ -298,7 +302,7 @@ def open_browser():
         return None
 
 # =====================================================================
-# RECOVERY UNK -> ép về buydevice (cure redirect Dashboard)
+# RECOVERY UNK -> ép về buydevice
 # =====================================================================
 def try_recover(browser, counters):
     if counters['unk_recovery_done'] or counters['recovery_goto_used'] >= MAX_RECOVERY_GOTO:
@@ -327,20 +331,20 @@ def try_recover(browser, counters):
 def load_state():
     msg_id, prev_state, owner_ping_id = None, {}, None
     if os.path.exists(MSG_ID_FILE):
-        msg_id = open(MSG_ID_FILE).read().strip()
+        msg_id = open(MSG_ID_FILE, encoding="utf-8").read().strip()
     if os.path.exists(PREV_STATE_FILE):
-        try: prev_state = json.load(open(PREV_STATE_FILE))
+        try: prev_state = json.load(open(PREV_STATE_FILE, encoding="utf-8"))
         except Exception: pass
     if os.path.exists(OWNER_PING_ID_FILE):
-        owner_ping_id = open(OWNER_PING_ID_FILE).read().strip() or None
+        owner_ping_id = open(OWNER_PING_ID_FILE, encoding="utf-8").read().strip() or None
     return msg_id, prev_state, owner_ping_id
 
 def save_state(msg_id, regions, owner_ping_id):
     ensure_dirs()
-    open(MSG_ID_FILE, 'w').write(str(msg_id))
-    json.dump(regions, open(PREV_STATE_FILE, 'w'))
+    open(MSG_ID_FILE, 'w', encoding="utf-8").write(str(msg_id))
+    json.dump(regions, open(PREV_STATE_FILE, 'w', encoding="utf-8"))
     if owner_ping_id:
-        open(OWNER_PING_ID_FILE, 'w').write(str(owner_ping_id))
+        open(OWNER_PING_ID_FILE, 'w', encoding="utf-8").write(str(owner_ping_id))
     elif os.path.exists(OWNER_PING_ID_FILE):
         os.remove(OWNER_PING_ID_FILE)
 
@@ -452,7 +456,7 @@ def check_and_ping(regions, prev_state):
 # MAIN LOOP
 # =====================================================================
 def main():
-    print("🏁 v5.6 starting (fix classify: trang 'Performing security verification' = CF, không còn nhầm UNK -> hết ping oan qua cửa UNK)")
+    print("🏁 v6.0 starting (Windows runner: desktop thật, không Xvfb; logic y nguyên v5.7)")
     ensure_dirs()
     msg_id, prev_state, owner_ping_id = load_state()
     state = {'owner_ping_msg_id': owner_ping_id, 'last_cleared_ts': None,
@@ -492,6 +496,7 @@ def main():
     fail_streak = 0
     critical_fail_streak = 0
     reopen_count = 0
+    ever_green = False
     last_minute_key = None
     start_time = time.time()
     exit_reason = None
@@ -617,12 +622,14 @@ def main():
                         if not cf_clicked:
                             browser.click_turnstile(); cf_clicked = True
                         if cf_min >= CF_STUCK_RESTART_MIN:
-                            if cf_restart_used >= MAX_CF_RESTART or real_goto_used >= MAX_REAL_GOTO:
+                            eff_max_restart = STARTUP_CF_MAX_RESTART if not ever_green else MAX_CF_RESTART
+                            if cf_restart_used >= eff_max_restart or real_goto_used >= MAX_REAL_GOTO:
                                 exit_reason = 'cf'
-                                print(f"🛑 [{hhmm}] Kẹt CF {cf_min}p (ctx {cf_restart_used}/{MAX_CF_RESTART}, goto {real_goto_used}/{MAX_REAL_GOTO}) -> nhường job sau lấy runner/IP mới (CF KHÔNG ping vì job sau có thể sống).")
+                                tag = "chưa từng xanh, IP bị nghi" if not ever_green else "đã từng xanh (TTL/flap)"
+                                print(f"🛑 [{hhmm}] Kẹt CF {cf_min}p (ctx {cf_restart_used}/{eff_max_restart}, goto {real_goto_used}/{MAX_REAL_GOTO}; {tag}) -> nhường job sau lấy runner/IP mới (CF KHÔNG ping).")
                                 break
                             cf_restart_used += 1; real_goto_used += 1
-                            print(f"🔄 [{hhmm}] Kẹt CF {cf_min}p -> mở context Chrome mới lần {cf_restart_used}/{MAX_CF_RESTART} (cooldown {CF_RESTART_COOLDOWN_S}s)")
+                            print(f"🔄 [{hhmm}] Kẹt CF {cf_min}p -> mở context Chrome mới lần {cf_restart_used}/{eff_max_restart} (cooldown {CF_RESTART_COOLDOWN_S}s)")
                             try: browser.close()
                             except Exception: pass
                             time.sleep(CF_RESTART_COOLDOWN_S)
@@ -686,6 +693,7 @@ def main():
                 last_regions = regions
                 fail_streak = 0
                 critical_fail_streak = 0
+                ever_green = True
                 state['unk_recovery_done'] = False
                 cf_snapped = False
                 ket_qua = ", ".join(f"{c}: {bool(regions.get(c))}" for c in ['SG','HK','JP','DE','US'])
@@ -714,7 +722,7 @@ def main():
                     msg_id = push_embed_error(summary, reason, fail_streak, msg_id)
 
             save_state(msg_id, last_regions, state['owner_ping_msg_id'])
-            print(f"🕐 Footer: {vn_now.strftime('%H:%M:%S')} (mode={mode} | reopen:{reopen_count} | cf-ctx:{cf_restart_used} | goto:{real_goto_used}/{MAX_REAL_GOTO} | recovery:{state['recovery_goto_used']}/{MAX_RECOVERY_GOTO} | since_goto:{mins_since_goto} | ping:{'có' if state['owner_ping_msg_id'] else 'không'})")
+            print(f"🕐 Footer: {vn_now.strftime('%H:%M:%S')} (mode={mode} | ever_green:{ever_green} | reopen:{reopen_count} | cf-ctx:{cf_restart_used} | goto:{real_goto_used}/{MAX_REAL_GOTO} | recovery:{state['recovery_goto_used']}/{MAX_RECOVERY_GOTO} | since_goto:{mins_since_goto} | ping:{'có' if state['owner_ping_msg_id'] else 'không'})")
 
             if exit_reason:
                 break
