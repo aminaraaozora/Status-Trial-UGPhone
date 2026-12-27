@@ -17,8 +17,14 @@ WEBHOOK_URL = os.environ.get('DISCORD_WEBHOOK_URL')
 ROLE_PING_ID = os.environ.get('ROLE_PING_ID')
 
 OWNER_ID = os.environ.get('OWNER_ID', '1160199218313564210')
-OWNER_PING_FAIL_THRESHOLD = 2
-OWNER_PING_COOLDOWN_S = 600
+OWNER_PING_FAIL_THRESHOLD = 2      # lỗi nghiêm trọng >= 2p mới ping
+OWNER_PING_DELETE_S = 300          # ping sống đúng 5 phút rồi xóa
+OWNER_PING_RESEND_MIN = 30         # cooldown 30p giữa 2 ping (persist qua job)
+
+# 🆕 Ảnh thumbnail bên phải embed. PHẢI là raw URL (blob URL là trang HTML, Discord không đọc).
+# Dùng bản JPG 2.73MB: proxy ảnh embed Discord giới hạn ~8MB, bản PNG 20.93MB sẽ không render.
+# Nếu sau này thay ảnh mới cùng tên file, thêm ?v=2 vào cuối URL để phá cache Discord.
+EMBED_THUMB_URL = "https://raw.githubusercontent.com/aminaraaozora/Status-Trial-UGPhone/main/images/UGPhone_Recovery.jpg"
 
 DURATION_MINUTES = 345
 PING_AUTO_DELETE = 300
@@ -46,7 +52,7 @@ DATA_DIR = "data"
 DEBUG_DIR = os.path.join(DATA_DIR, "debug")
 MSG_ID_FILE = os.path.join(DATA_DIR, "message_id.txt")
 PREV_STATE_FILE = os.path.join(DATA_DIR, "prev_state.json")
-OWNER_PING_ID_FILE = os.path.join(DATA_DIR, "owner_ping_id.txt")
+OWNER_PING_STATE_FILE = os.path.join(DATA_DIR, "owner_ping_state.json")
 DEBUG_SHOT = os.path.join(DEBUG_DIR, "last_error.png")
 
 # MỖI flag = 2 ký tự regional-indicator (U+1F1E6..U+1F1FF). ĐỪNG để cụt.
@@ -124,10 +130,8 @@ def is_cf_verifying(html):
         return False
     low = html.lower()
     return any(m in low for m in (
-        # biến thể CŨ
         'verifying you are human', 'this may take a few seconds',
         'checking your browser', 'just a moment',
-        # biến thể managed challenge MỚI (bằng chứng ảnh last_error.png)
         'performing security verification',
         'this website uses a security service',
         'verifies you are not a bot',
@@ -203,9 +207,7 @@ def regions_complete(regions):
     return regions is not None and all(v is not None for v in regions.values())
 
 # =====================================================================
-# BROWSER WRAPPER (DrissionPage / Chrome-CDP)
-#   v6.0: args khớp ĐÚNG config win-test đã PASS+DATA+SOAK-CLEAN
-#   (thêm --lang=vi-VN). Windows desktop thật, KHÔNG Xvfb.
+# BROWSER WRAPPER (DrissionPage / Chrome-CDP) — config đã SOAK-CLEAN
 # =====================================================================
 class ChromeCDPBrowser:
     def __init__(self):
@@ -326,27 +328,91 @@ def try_recover(browser, counters):
     return False, None, None
 
 # =====================================================================
+# OWNER PING v6.0 — sống 5p rồi xóa, cooldown 30p PERSIST qua job.
+#   Chuỗi bảo đảm KHÔNG MỒ CÔI:
+#   (1) persist ID+hạn xóa NGAY khi post (không đợi cuối vòng/break)
+#   (2) flush mỗi phút + job sau load pending -> xóa bù tin quá hạn
+#   (3) BÓ TAY: ping -> chờ đủ 5p -> XÓA -> job MỚI dừng (finally honor_wait)
+# =====================================================================
+def load_ping_state():
+    try:
+        d = json.load(open(OWNER_PING_STATE_FILE, encoding="utf-8"))
+        return {"last_ping_ts": float(d.get("last_ping_ts") or 0),
+                "pending": [p for p in d.get("pending", []) if p.get("id")]}
+    except Exception:
+        return {"last_ping_ts": 0.0, "pending": []}
+
+def save_ping_state(ps):
+    ensure_dirs()
+    open(OWNER_PING_STATE_FILE, "w", encoding="utf-8").write(json.dumps(ps))
+
+def flush_owner_pings(ps, honor_wait=False):
+    """Xóa ping đến hạn. honor_wait=True (finally): CHỜ nốt hạn 5p rồi xóa,
+    job chỉ dừng SAU khi tin cầu cứu đã bị xóa."""
+    if not ps["pending"]:
+        return
+    keep = []
+    for p in ps["pending"]:
+        delay = p.get("delete_at", 0) - time.time()
+        if honor_wait and delay > 0:
+            print(f"⏳ Chờ {int(delay)}s còn lại của hạn 5p trước khi xóa ping rồi mới dừng job...")
+            time.sleep(min(delay, OWNER_PING_DELETE_S))
+        if not WEBHOOK_URL:
+            continue
+        try:
+            r = requests.delete(f"{WEBHOOK_URL}/messages/{p['id']}", timeout=15)
+            if r.status_code in (200, 204, 404):
+                print(f"🧹 Đã xóa ping chủ (msg={p['id']})")
+                continue
+            if r.status_code in (401, 403):
+                print(f"⚠️ Webhook hết quyền ({r.status_code}) -> bỏ ping {p['id']}, không retry vô hạn")
+                continue
+            print(f"⚠️ Xóa ping fail HTTP {r.status_code} -> giữ để retry")
+        except Exception as e:
+            print(f"⚠️ Xóa ping lỗi: {e} -> giữ để retry")
+        keep.append(p)
+    ps["pending"] = keep
+    save_ping_state(ps)
+
+def maybe_owner_ping(ps, fail_streak):
+    if fail_streak < OWNER_PING_FAIL_THRESHOLD:
+        return
+    now = time.time()
+    if now - ps["last_ping_ts"] < OWNER_PING_RESEND_MIN * 60:
+        return   # cooldown 30p persist -> tối đa 2 ping/giờ, không bao giờ 99+
+    content = (f"<@{OWNER_ID}> ⚠️ Bot đang bị lỗi rồi kìa, mau mau fix lỗi nhanh "
+               f"để cho các ae biết server máy nào còn ‼️")
+    if not WEBHOOK_URL:
+        print("📣 (khong webhook) OWNER PING skipped")
+        return
+    try:
+        r = requests.post(f"{WEBHOOK_URL}?wait=true", json={"content": content}, timeout=15)
+        if r.status_code == 200:
+            pid = r.json().get("id")
+            if pid:
+                ps["last_ping_ts"] = now
+                ps["pending"].append({"id": pid, "delete_at": now + OWNER_PING_DELETE_S})
+                save_ping_state(ps)   # persist NGAY — break/job chết không mất ID
+                print(f"📣 Ping chủ (msg={pid}), tự xóa sau {OWNER_PING_DELETE_S}s")
+    except Exception as e:
+        print(f"⚠️ Ping chủ lỗi: {e}")
+
+# =====================================================================
 # DISCORD & STATE
 # =====================================================================
 def load_state():
-    msg_id, prev_state, owner_ping_id = None, {}, None
+    msg_id, prev_state = None, {}
     if os.path.exists(MSG_ID_FILE):
         msg_id = open(MSG_ID_FILE, encoding="utf-8").read().strip()
     if os.path.exists(PREV_STATE_FILE):
         try: prev_state = json.load(open(PREV_STATE_FILE, encoding="utf-8"))
         except Exception: pass
-    if os.path.exists(OWNER_PING_ID_FILE):
-        owner_ping_id = open(OWNER_PING_ID_FILE, encoding="utf-8").read().strip() or None
-    return msg_id, prev_state, owner_ping_id
+    return msg_id, prev_state
 
-def save_state(msg_id, regions, owner_ping_id):
+def save_state(msg_id, regions):
     ensure_dirs()
     open(MSG_ID_FILE, 'w', encoding="utf-8").write(str(msg_id))
     json.dump(regions, open(PREV_STATE_FILE, 'w', encoding="utf-8"))
-    if owner_ping_id:
-        open(OWNER_PING_ID_FILE, 'w', encoding="utf-8").write(str(owner_ping_id))
-    elif os.path.exists(OWNER_PING_ID_FILE):
-        os.remove(OWNER_PING_ID_FILE)
 
 def delete_message_after(mid, delay):
     def _d():
@@ -360,6 +426,7 @@ def build_embed(regions):
                "value": "🟢 Còn máy" if regions.get(c) else "🔴 Hết máy",
                "inline": True} for c, i in REGIONS.items()]
     return {"title": "📱 Trạng thái UGPhone Trial", "color": color,
+            "thumbnail": {"url": EMBED_THUMB_URL},   # 🆕 ảnh bên phải embed
             "fields": fields, "footer": {"text": f"Uptime: {get_time_24h()}"}}
 
 def build_embed_error(summary, reason, fail_streak):
@@ -367,6 +434,7 @@ def build_embed_error(summary, reason, fail_streak):
             f"🤔 **Lí do:** {reason}\n"
             f"🛠️ Chúng tôi sẽ tìm ra nguyên nhân và cố gắng sửa chữa lỗi đang gặp phải.")
     return {"title": "📱 Trạng thái UGPhone Trial", "color": 0xed4245,
+            "thumbnail": {"url": EMBED_THUMB_URL},   # 🆕 cả embed lỗi cũng có ảnh
             "description": desc,
             "footer": {"text": f"Uptime: {get_time_24h()} | Fail liên tiếp: {fail_streak}p"}}
 
@@ -398,48 +466,6 @@ def push_embed_error(summary, reason, fail_streak, msg_id=None):
     except Exception: pass
     return msg_id
 
-def post_owner_ping_once(state):
-    if state['owner_ping_msg_id'] is not None:
-        return
-    now = time.time()
-    lc = state.get('last_cleared_ts')
-    if lc is not None and (now - lc) < OWNER_PING_COOLDOWN_S:
-        print(f"⏸️ Bỏ qua ping (vừa xóa {int(now-lc)}s trước < cooldown {OWNER_PING_COOLDOWN_S}s) -> chống flap")
-        return
-    content = (f"<@{OWNER_ID}> ⚠️ Bot đang bị lỗi rồi kìa, mau mau fix lỗi nhanh "
-               f"để cho các ae biết server máy nào còn ‼️")
-    if not WEBHOOK_URL:
-        print("📣 (khong webhook) OWNER PING skipped")
-        return
-    try:
-        r = requests.post(f"{WEBHOOK_URL}?wait=true", json={"content": content})
-        if r.status_code == 200:
-            pid = r.json().get("id")
-            if pid:
-                state['owner_ping_msg_id'] = pid
-                print(f"📣 Đã ping chủ (msg={pid}), GIỮ đến khi xanh")
-    except Exception as e:
-        print(f"⚠️ Ping chủ lỗi: {e}")
-
-def clear_owner_ping(state):
-    pid = state['owner_ping_msg_id']
-    if pid is None:
-        return
-    if not WEBHOOK_URL:
-        state['owner_ping_msg_id'] = None
-        state['last_cleared_ts'] = time.time()
-        return
-    try:
-        r = requests.delete(f"{WEBHOOK_URL}/messages/{pid}")
-        if r.status_code in (200, 204):
-            state['owner_ping_msg_id'] = None
-            state['last_cleared_ts'] = time.time()
-            print(f"🧹 Đã xóa tin ping chủ (msg={pid}) -> cooldown chống flap bắt đầu")
-        else:
-            print(f"⚠️ Xóa ping fail HTTP {r.status_code} -> GIỮ id để retry (không post trùng)")
-    except Exception as e:
-        print(f"⚠️ Xóa ping lỗi: {e} -> GIỮ id để retry (không post trùng)")
-
 def check_and_ping(regions, prev_state):
     if not ROLE_PING_ID or not WEBHOOK_URL: return
     new_stock = [REGIONS[c]['name'] for c, v in regions.items() if v and not prev_state.get(c, False)]
@@ -456,11 +482,12 @@ def check_and_ping(regions, prev_state):
 # MAIN LOOP
 # =====================================================================
 def main():
-    print("🏁 v6.0 starting (Windows runner: desktop thật, không Xvfb; logic y nguyên v5.7)")
+    print("🏁 v6.0 starting (Windows + Chrome-CDP | ping 5p tự xóa | thumbnail embed)")
     ensure_dirs()
-    msg_id, prev_state, owner_ping_id = load_state()
-    state = {'owner_ping_msg_id': owner_ping_id, 'last_cleared_ts': None,
-             'recovery_goto_used': 0, 'unk_recovery_done': False}
+    msg_id, prev_state = load_state()
+    ps = load_ping_state()
+    flush_owner_pings(ps)   # xóa bù ping quá hạn job trước để lại (nếu có)
+    state = {'recovery_goto_used': 0, 'unk_recovery_done': False}
     last_regions = prev_state if prev_state else {c: False for c in REGIONS}
 
     browser = open_browser()
@@ -512,6 +539,7 @@ def main():
             hhmm = vn_now.strftime('%H:%M')
             mins_since_goto += 1
             mode_before = mode
+            flush_owner_pings(ps)   # mỗi phút: xóa ping đến hạn 5p
 
             if not browser.is_really_alive():
                 print(f"💀 [{hhmm}] Browser chết (title fail) -> reopen...")
@@ -520,15 +548,15 @@ def main():
                 reopen_count += 1
                 if reopen_count > MAX_BROWSER_REOPEN:
                     exit_reason = 'dead'
-                    print(f"🛑 Reopen {reopen_count} lần (quá {MAX_BROWSER_REOPEN}) -> bó tay, ping rồi dừng êm.")
-                    post_owner_ping_once(state)
+                    print(f"🛑 Reopen {reopen_count} lần (quá {MAX_BROWSER_REOPEN}) -> bó tay, ping rồi chờ xóa xong mới dừng.")
+                    maybe_owner_ping(ps, OWNER_PING_FAIL_THRESHOLD)
                     break
                 time.sleep(REOPEN_COOLDOWN_S)
                 browser = open_browser()
                 if not browser:
                     exit_reason = 'dead-openfail'
-                    print("❌ Reopen thất bại -> bó tay, ping rồi dừng êm.")
-                    post_owner_ping_once(state)
+                    print("❌ Reopen thất bại -> bó tay, ping rồi chờ xóa xong mới dừng.")
+                    maybe_owner_ping(ps, OWNER_PING_FAIL_THRESHOLD)
                     break
                 real_goto_used += 1; mins_since_goto = 0
                 mode = classify(browser.peek_html())
@@ -669,16 +697,16 @@ def main():
                                 snap_and_push(browser)
                                 if unk_min >= UNK_GIVEUP_MIN:
                                     exit_reason = 'unk'
-                                    print(f"🛑 [{hhmm}] Trang không rõ mặt {unk_min}p -> bó tay, ping rồi dừng êm.")
-                                    post_owner_ping_once(state)
+                                    print(f"🛑 [{hhmm}] Trang không rõ mặt {unk_min}p -> bó tay, ping rồi chờ xóa xong mới dừng.")
+                                    maybe_owner_ping(ps, OWNER_PING_FAIL_THRESHOLD)
                                     break
                                 print(f"❓ [{hhmm}] UNK (Dashboard) recovery fail {unk_min}/{UNK_GIVEUP_MIN}p -> chờ thụ động.")
                         else:
                             mode, unk_min, srv_min, cf_min = 'UNK', new_unk, 0, 0
                             if unk_min >= UNK_GIVEUP_MIN:
                                 exit_reason = 'unk'
-                                print(f"🛑 [{hhmm}] Trang không rõ mặt {unk_min}p -> bó tay, ping rồi dừng êm.")
-                                post_owner_ping_once(state)
+                                print(f"🛑 [{hhmm}] Trang không rõ mặt {unk_min}p -> bó tay, ping rồi chờ xóa xong mới dừng.")
+                                maybe_owner_ping(ps, OWNER_PING_FAIL_THRESHOLD)
                                 break
                             print(f"❓ [{hhmm}] UNK dai dẳng {unk_min}/{UNK_GIVEUP_MIN}p (đã recovery episode này) -> chờ thụ động.")
             except Exception as e:
@@ -699,7 +727,6 @@ def main():
                 ket_qua = ", ".join(f"{c}: {bool(regions.get(c))}" for c in ['SG','HK','JP','DE','US'])
                 print(f"✅ Check [{hhmm}] ({via}): {ket_qua}")
                 msg_id = push_embed(last_regions, msg_id)
-                clear_owner_ping(state)
             else:
                 if summary is None:
                     summary, reason = error_summary_reason(mode, via)
@@ -709,8 +736,7 @@ def main():
                     critical_fail_streak += 1
                     print(f"❌ Fail [{fail_streak}] [{hhmm}] (mode={mode} CRITICAL) :: {summary} | {reason[:80]}")
                     msg_id = push_embed_error(summary, reason, fail_streak, msg_id)
-                    if critical_fail_streak >= OWNER_PING_FAIL_THRESHOLD:
-                        post_owner_ping_once(state)
+                    maybe_owner_ping(ps, critical_fail_streak)
                 elif mode == 'CF' and cf_min <= CF_GRACE_MIN:
                     print(f"⏳ [{hhmm}] CF thoáng qua (cf_min={cf_min}<={CF_GRACE_MIN}) -> giữ embed xanh, chưa tính fail.")
                     msg_id = push_embed(last_regions, msg_id)
@@ -721,8 +747,8 @@ def main():
                     print(f"❌ Fail [{fail_streak}] [{hhmm}] (mode={mode} tự-lo, KHÔNG ping) :: {summary} | {reason[:80]}")
                     msg_id = push_embed_error(summary, reason, fail_streak, msg_id)
 
-            save_state(msg_id, last_regions, state['owner_ping_msg_id'])
-            print(f"🕐 Footer: {vn_now.strftime('%H:%M:%S')} (mode={mode} | ever_green:{ever_green} | reopen:{reopen_count} | cf-ctx:{cf_restart_used} | goto:{real_goto_used}/{MAX_REAL_GOTO} | recovery:{state['recovery_goto_used']}/{MAX_RECOVERY_GOTO} | since_goto:{mins_since_goto} | ping:{'có' if state['owner_ping_msg_id'] else 'không'})")
+            save_state(msg_id, last_regions)
+            print(f"🕐 Footer: {vn_now.strftime('%H:%M:%S')} (mode={mode} | ever_green:{ever_green} | reopen:{reopen_count} | cf-ctx:{cf_restart_used} | goto:{real_goto_used}/{MAX_REAL_GOTO} | recovery:{state['recovery_goto_used']}/{MAX_RECOVERY_GOTO} | since_goto:{mins_since_goto} | ping_pending:{len(ps['pending'])})")
 
             if exit_reason:
                 break
@@ -731,6 +757,10 @@ def main():
     except KeyboardInterrupt:
         print("🛑 Dừng bot.")
     finally:
+        # 🔒 v6.0: BÓ TAY là phải XÓA XONG tin cầu cứu mới được dừng.
+        # Chờ nốt hạn 5p của ping đang treo -> xóa đồng bộ -> rồi mới thoát.
+        try: flush_owner_pings(ps, honor_wait=True)
+        except Exception: pass
         if browser:
             try: browser.close()
             except Exception: pass
