@@ -19,7 +19,9 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run CF test script
-        run: python -u test_cf_all.py
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -X utf8 -u test_cf_all.py
 
       - name: Upload debug screenshots
         if: always()
