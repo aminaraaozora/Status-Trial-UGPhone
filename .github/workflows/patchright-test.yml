@@ -1,0 +1,31 @@
+name: patchright-test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  patchright-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install patchright + Chromium bundle (patched)
+      run: |
+        pip install patchright
+        # thử --with-deps trước; nếu fail, log sẽ tố -> đổi sang 'patchright install chromium' thuần
+        python -m patchright install --with-deps chromium || python -m patchright install chromium
+
+    - name: Run patchright test (headed Chromium-patched qua Xvfb 1920x1080)
+      run: xvfb-run --server-args="-screen 0 1920x1080x24" python -u patchright_test.py
+
+    - name: Upload screenshot
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: patchright-screenshot
+        path: patchright_test.png
