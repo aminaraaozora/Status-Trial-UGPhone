@@ -3,3 +3,4 @@ patchright
 beautifulsoup4
 requests
 pytz
+seleniumbase
