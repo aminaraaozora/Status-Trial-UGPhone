@@ -1,11 +1,11 @@
-name: Test CF Bypass (WARP + DrissionPage + SeleniumBase)
+name: Test CF Bypass (Windows + DrissionPage + SeleniumBase)
 
 on:
   workflow_dispatch:
 
 jobs:
   test-cf:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -15,32 +15,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Setup Cloudflare WARP (Đổi IP ra khỏi Azure)
-        run: |
-          curl -fsSL https://cloudflareclient.com | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://cloudflareclient.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update && sudo apt-get install -y cloudflare-warp
-          warp-cli --accept-tos registration new
-          warp-cli --accept-tos mode warp
-          warp-cli --accept-tos connect
-          sleep 5
-          echo "=== Kiểm tra trạng thái IP & WARP ==="
-          curl -s https://cloudflare.com | grep -E "ip=|warp=|loc=" || true
-
-      - name: Install Google Chrome & Xvfb
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb wget gnupg python3-tk python3-dev
-          wget -q -O - https://google.com | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://google.com stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
-          sudo apt-get update
-          sudo apt-get install -y google-chrome-stable
-
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Run CF test script with Xvfb
-        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python -u test_cf_all.py
+      - name: Run CF test script
+        run: python -u test_cf_all.py
 
       - name: Upload debug screenshots
         if: always()
